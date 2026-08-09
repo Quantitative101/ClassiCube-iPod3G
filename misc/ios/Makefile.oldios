@@ -1,0 +1,204 @@
+.SUFFIXES:
+
+#---------------------------------------------------------------------------------
+# Configurable options
+#---------------------------------------------------------------------------------
+# Name of the final output
+TARGET 			= ClassiCube
+# List of directories containing source code
+SOURCE_DIRS		= src src/ios third_party/bearssl
+
+# 32-bit armv7 only - targeting iPod touch (3rd generation) / iOS 5.0
+ARCH_32		:= armv7
+FULL_TARGET	:= $(TARGET)-iPhoneOS
+
+# minimum iOS runtime/deployment version (also embedded literally in
+# BUILD_VERSION_DIRECTIVE below - keep the two in sync if you change this)
+IOS_MIN_VERSION ?= 5.0
+BUILD_VERSION_DIRECTIVE := .build_version ios, 5, 0
+
+#---------------------------------------------------------------------------------
+# Paths - point at extracted Xcode 3.2.6 / iOS SDK 4.3 toolchain
+#---------------------------------------------------------------------------------
+THEOS_ROOT      := $(HOME)/theos
+IOS_SDK_PATH	:= $(THEOS_ROOT)/sdks/iPhoneOS4.3.sdk
+OLD_CLANG		:= $(THEOS_ROOT)/toolchain/iPhoneOS4.3/iPhoneOS.platform/Developer/usr/bin/clang
+# armv7 soft-division helpers (__divsi3 etc) - old clang doesn't emit ARM
+# hardware divide instructions and modern host doesn't provide these symbols
+LIBGCC_ARMV7	:= $(THEOS_ROOT)/toolchain/iPhoneOS4.3/iPhoneOS.platform/Developer/usr/lib/libgcc_armv7.a
+
+# Directories where object files are placed
+BUILD_DIR_ROOT	:= build/ios
+BUILD_DIR_APP	:= $(BUILD_DIR_ROOT)/$(FULL_TARGET).app
+BUILD_DIR_32	:= $(BUILD_DIR_ROOT)/$(ARCH_32)
+
+#---------------------------------------------------------------------------------
+# Compiler tools/paths
+#---------------------------------------------------------------------------------
+# NOTE: we use the SYSTEM (modern) as/ld, not old ones - old ld doesn't run
+# on modern macOS at all, but modern ld still supports armv7 codegen fine.
+# Old clang is only used to emit .s text; we assemble/link with modern tools.
+# (Old clang's .s output lacks the .build_version directive modern ld needs
+# to tag the object as iOS rather than macOS, so we inject it manually.)
+CC_OLD	:= $(OLD_CLANG)
+AS      := as
+LD      := ld
+PLBUDDY	:= /usr/libexec/PlistBuddy
+PLUTIL  := /usr/bin/plutil
+
+#---------------------------------------------------------------------------------
+# Code generation
+#---------------------------------------------------------------------------------
+M_FILES := $(wildcard src/ios/*.m)
+C_FILES := $(foreach dir,$(SOURCE_DIRS),$(wildcard $(dir)/*.c))
+OBJS_32	:= $(addprefix $(BUILD_DIR_32)/, $(notdir $(C_FILES:%.c=%.o) $(M_FILES:%.m=%.o)))
+
+# CFLAGS trimmed of flags old clang (2011, LLVM 2.9) doesn't understand
+#
+# -Xclang -target-abi -Xclang aapcs -mfloat-abi=hard: this old clang, even
+# with a correctly-formed iOS triple (thumbv7-apple-darwinX.0.0-iphoneos via
+# -miphoneos-version-min), silently defaults armv7 to "-target-abi apcs-gnu
+# -mfloat-abi soft -target-feature +soft-float-abi" - the Linux/embedded EABI
+# calling convention, NOT the AAPCS hard-float VFP ABI real iOS ARM
+# binaries/UIKit are built with. That ABI mismatch is almost certainly why
+# UIKit SIGSEGVs immediately inside UIApplicationMain - arguments/structs get
+# laid out wrong (register vs stack passing, float register usage) the
+# moment anything nontrivial crosses a call boundary into system frameworks.
+# -target-abi is a -cc1-only flag with no driver-level spelling, so we pass
+# it via -Xclang (appended after the driver's own -target-abi apcs-gnu;
+# -cc1 takes the last occurrence of a flag, so ours wins). -mfloat-abi=hard
+# is a normal driver flag and works directly.
+# -fno-strict-aliasing: BearSSL's multihash/state code relies on type-punning
+# through unions and raw pointer arithmetic (gen_hash_context union, and
+# get_state_offset()'s "(unsigned char *)ctx + offset" casts reinterpreted
+# as hash-state structs). This old (2011, LLVM 2.9) clang has much weaker/
+# buggier alias analysis than modern compilers, and -fstrict-aliasing here is
+# a plausible cause of the deterministic SIGSEGV inside br_multihash_init on
+# the very first TLS handshake (BearSSL is otherwise correctly wired: all 6
+# hash vtables are set via br_ssl_engine_set_hash/br_multihash_setimpl before
+# use). Disabling strict aliasing is the standard, safe mitigation for this
+# class of miscompilation and costs little at -Os.
+CFLAGS  := -g -Os -fno-math-errno -fvisibility=hidden -fno-common \
+           -Xclang -target-abi -Xclang aapcs -mfloat-abi=hard \
+           -DCC_BUILD_OLDIOS \
+           -Wno-missing-field-initializers -Wno-missing-prototypes \
+           -isysroot $(IOS_SDK_PATH) -fno-strict-aliasing \
+           -miphoneos-version-min=$(IOS_MIN_VERSION)
+MFLAGS  := $(CFLAGS)
+
+# -no_pie: iOS 5/6-era app binaries are not PIE.
+#
+# CRT1: our earlier bare "-e _main" link set LC_UNIXTHREAD's initial PC
+# directly to our own main(), bypassing crt1.o's _start entirely. Every real
+# Xcode-built iOS app links against crt1.o/crt1.3.1.o, which IS the actual
+# Mach-O entry point (LC_MAIN/LC_UNIXTHREAD target) and is responsible for
+# process bootstrap ordering relative to dyld/libSystem/objc init before
+# jumping to main() as an ordinary called function. Skipping it appears to be
+# the actual cause of the SIGSEGV inside UIApplicationMain (confirmed
+# reproducing identically on real armv7 iOS 5.1.1 and armv7s iOS 6.1.4
+# hardware, independent of ABI/PIE/signing) - crt1.3.1.o is the deployment
+# floor >=3.1 variant, matching our 5.0 minimum.
+CRT1     := $(IOS_SDK_PATH)/usr/lib/crt1.3.1.o
+LDFLAGS  := -arch $(ARCH_32) -syslibroot $(IOS_SDK_PATH) -ios_version_min $(IOS_MIN_VERSION) -no_pie
+LIBS 	 := -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework OpenGLES -framework UIKit -framework Security -framework CoreText -framework QuartzCore -lobjc -lSystem $(LIBGCC_ARMV7)
+
+#---------------------------------------------------------------------------------
+# main targets
+#---------------------------------------------------------------------------------
+all: $(BUILD_DIR_32) $(BUILD_DIR_APP) $(FULL_TARGET).ipa
+
+$(BUILD_DIR_32):
+	mkdir -p $(BUILD_DIR_32)
+
+$(BUILD_DIR_APP):
+	mkdir -p $(BUILD_DIR_APP)
+
+#---------------------------------------------------------------------------------
+# executable generation
+#---------------------------------------------------------------------------------
+$(BUILD_DIR_32)/$(TARGET): $(OBJS_32)
+	$(LD) $(CRT1) $^ $(LDFLAGS) $(LIBS) -o $@
+
+$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_32)/$(TARGET)
+	cp $< $@
+
+$(BUILD_DIR_APP)/Info.plist: misc/ios/Info.plist.oldios
+	cp $^ $@
+	$(PLBUDDY) -c "add MinimumOSVersion string $(IOS_MIN_VERSION)" $@
+	$(PLBUDDY) -c "add UIDeviceFamily array" $@
+	$(PLBUDDY) -c "add UIDeviceFamily:0 integer 1" $@
+	$(PLUTIL) -convert binary1 $@
+
+$(BUILD_DIR_APP)/PkgInfo: misc/ios/PkgInfo
+	cp $^ $@
+
+# App icons + launch images - iOS 5/6-era UIApplicationMain bootstrap expects
+# to find these by filename convention even without an Info.plist reference,
+# and going through its icon/launch-image loading path with none present at
+# all appears to be what's crashing UIKit before our delegate ever runs.
+$(BUILD_DIR_APP)/Icon.png: misc/ios/oldios_resources/Icon.png
+	cp $^ $@
+
+$(BUILD_DIR_APP)/Icon-small.png: misc/ios/oldios_resources/Icon-small.png
+	cp $^ $@
+
+$(BUILD_DIR_APP)/Default.png: misc/ios/oldios_resources/Default.png
+	cp $^ $@
+
+$(BUILD_DIR_APP)/Default@2x.png: misc/ios/oldios_resources/Default@2x.png
+	cp $^ $@
+
+$(BUILD_DIR_APP)/Default-568h@2x.png: misc/ios/oldios_resources/Default-568h@2x.png
+	cp $^ $@
+
+# Pre-fetched game resources (texture packs, sound/music files) bundled into
+# the .app so first launch doesn't need working HTTPS to become playable.
+# See src/ios/interop_ios.m's SeedBundledGameResources, which copies these
+# from the app bundle into Documents/ on first launch if not already present.
+GAME_RESOURCES_SRC := misc/ios/oldios_resources/game_resources
+GAME_RESOURCES_FILES := $(shell find $(GAME_RESOURCES_SRC) -type f)
+GAME_RESOURCES_DST := $(patsubst $(GAME_RESOURCES_SRC)/%,$(BUILD_DIR_APP)/GameResources/%,$(GAME_RESOURCES_FILES))
+
+$(BUILD_DIR_APP)/GameResources/%: $(GAME_RESOURCES_SRC)/%
+	mkdir -p $(dir $@)
+	cp $< $@
+
+RESOURCES := $(BUILD_DIR_APP)/Icon.png $(BUILD_DIR_APP)/Icon-small.png \
+             $(BUILD_DIR_APP)/Default.png $(BUILD_DIR_APP)/Default@2x.png \
+             $(BUILD_DIR_APP)/Default-568h@2x.png \
+             $(GAME_RESOURCES_DST)
+
+$(FULL_TARGET).ipa: $(BUILD_DIR_APP)/$(TARGET) $(BUILD_DIR_APP)/Info.plist $(BUILD_DIR_APP)/PkgInfo $(RESOURCES)
+	rm -rf Payload
+	mkdir -p Payload
+	cp -R $(BUILD_DIR_APP) Payload
+	mv Payload/$(FULL_TARGET).app Payload/$(TARGET).app
+	zip -r $(FULL_TARGET).ipa Payload
+
+#---------------------------------------------------------------------------------
+# Object generation - compile to .s with OLD clang, patch in the missing
+# build-version directive, then assemble + link with modern as/ld.
+#---------------------------------------------------------------------------------
+$(BUILD_DIR_32)/%.o : src/%.c
+	$(CC_OLD) -arch $(ARCH_32) $(CFLAGS) -S $< -o $@.s
+	echo "$(BUILD_VERSION_DIRECTIVE)" > $@.fixed.s
+	cat $@.s >> $@.fixed.s
+	$(AS) -arch $(ARCH_32) -o $@ $@.fixed.s
+
+$(BUILD_DIR_32)/%.o : src/ios/%.c
+	$(CC_OLD) -arch $(ARCH_32) $(CFLAGS) -S $< -o $@.s
+	echo "$(BUILD_VERSION_DIRECTIVE)" > $@.fixed.s
+	cat $@.s >> $@.fixed.s
+	$(AS) -arch $(ARCH_32) -o $@ $@.fixed.s
+
+$(BUILD_DIR_32)/%.o : src/ios/%.m
+	$(CC_OLD) -arch $(ARCH_32) $(MFLAGS) -S $< -o $@.s
+	echo "$(BUILD_VERSION_DIRECTIVE)" > $@.fixed.s
+	cat $@.s >> $@.fixed.s
+	$(AS) -arch $(ARCH_32) -o $@ $@.fixed.s
+
+$(BUILD_DIR_32)/%.o : third_party/bearssl/%.c
+	$(CC_OLD) -arch $(ARCH_32) $(CFLAGS) -S $< -o $@.s
+	echo "$(BUILD_VERSION_DIRECTIVE)" > $@.fixed.s
+	cat $@.s >> $@.fixed.s
+	$(AS) -arch $(ARCH_32) -o $@ $@.fixed.s

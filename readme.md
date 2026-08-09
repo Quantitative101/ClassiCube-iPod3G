@@ -67,6 +67,4 @@ You, if you're reading this and actually try it on real hardware like I did, let
 
 
 <img width="3000" height="4000" alt="20260809_140123" src="https://github.com/user-attachments/assets/3961cb0b-bb40-476a-824c-01afafe3955d" />
-<img width="3000" height="4000" alt="20260809_140116" src="https://github.com/user-attachments/assets/a69c057b-f05d-4a69-af8e-9cbc2f5da58d" />
-<img width="3000" height="4000" alt="20260809_140132" src="https://github.com/user-attachments/assets/d1193cf5-a09c-42f7-bf10-13c219e0085c" />
 <img width="3000" height="4000" alt="20260809_140127" src="https://github.com/user-attachments/assets/28aa655a-90fc-415b-a04d-6e599f3c89aa" />
